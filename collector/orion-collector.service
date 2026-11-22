@@ -7,5 +7,7 @@ Wants=network-online.target
 Type=oneshot
 DynamicUser=yes
 EnvironmentFile=/etc/orion-collector.env
+# Candle cache between runs (see collect.py); systemd sets STATE_DIRECTORY.
+StateDirectory=orion-collector
 ExecStart=/usr/bin/python3 /opt/orion-collector/collect.py
 TimeoutStartSec=280

@@ -12,7 +12,15 @@ so the run stays short.
 Standard library only. Environment:
   ORION_WRITE_SECRET  the Worker's WRITE_SECRET
   ORION_API_URL       defaults to the deployed Worker
-  HEALTHCHECK_URL     optional, pinged after each saved run
+  HEALTHCHECK_URL     optional: /start when a run begins, the plain URL once it
+                      saved its data, /fail with the reason if it didn't
+  STATE_DIRECTORY     set by systemd's StateDirectory=; holds the candle cache
+
+The cache keeps the last day of 5-minute candles between runs, so a run only
+reads the few candles since the last one. Those requests cost weight 1 instead
+of 2, which halves the run's weight. That matters because this IP's weight is
+shared with the Railway bot's traffic through the proxy. Without the cache
+(first run, or run by hand) every symbol is read in full, as before.
 
 Each row also holds the top 20 of every combination of three coin groups, so
 the Trading Hours page can leave groups out: b is BTC and ETH, l the other
@@ -29,6 +37,7 @@ Usage: collect.py [--dry-run]   (--dry-run prints the row and list sizes, writes
 import json
 import os
 import re
+import signal
 import sys
 import time
 import urllib.error
@@ -59,6 +68,10 @@ GROUP_SETS = ("b", "l", "s", "bl", "bs", "ls")
 BUCKET_MIN_VOLUME = 500_000
 # Crypto contracts that don't trade like a coin: gold tokens and Binance's indexes.
 BUCKET_EXCLUDED = {"PAXG", "XAUT", "BTCDOM", "ALL"}
+INTERVAL_MS = {"5m": SLOT_MS, "1h": 60 * MINUTE_MS}
+# Binance charges weight 1 for a klines request of fewer than 100 candles, 2 up to 499.
+CHEAP_LIMIT = 99
+CACHE_FILE = "candles-5m.json"
 
 
 class BinanceBackoff(Exception):
@@ -197,18 +210,30 @@ def post(path, body):
     return result
 
 
-def read_candles(symbols, interval, limit, last_open_ms, min_share=MIN_SUCCESS_SHARE):
+def read_candles(symbols, interval, limit, last_open_ms, min_share=MIN_SUCCESS_SHARE, cache=None):
     """Return {symbol: [(open_ms, trades, volume, close)]} ending at last_open_ms.
+
+    cache, if given, is {symbol: rows} saved by an earlier call with the same
+    interval and limit. A symbol in it only reads the candles since its last
+    cached one (plus that one again), and the cache is updated in place as
+    symbols are read, so a run that is stopped halfway still keeps its progress.
 
     Raises if fewer than min_share of the symbols could be read.
     """
+    step = INTERVAL_MS[interval]
     series = {}
     failed = 0
     # Sequential on purpose: this spreads the requests across the run.
     for symbol in symbols:
+        cached = cache.get(symbol) if cache is not None else None
+        fetch = limit
+        if cached:
+            missing = (last_open_ms - cached[-1][0]) // step
+            if 0 <= missing <= CHEAP_LIMIT - 2:
+                fetch = missing + 2
         try:
             rows = binance_get(
-                f"/fapi/v1/klines?symbol={urllib.parse.quote(symbol)}&interval={interval}&endTime={last_open_ms}&limit={limit}"
+                f"/fapi/v1/klines?symbol={urllib.parse.quote(symbol)}&interval={interval}&endTime={last_open_ms}&limit={fetch}"
             )
         except BinanceBackoff:
             raise
@@ -216,7 +241,13 @@ def read_candles(symbols, interval, limit, last_open_ms, min_share=MIN_SUCCESS_S
             failed += 1
             continue
         if rows and rows[-1][0] == last_open_ms:
-            series[symbol] = [(c[0], int(c[8]), round(float(c[7])), float(c[4])) for c in rows]
+            fresh = [(c[0], int(c[8]), round(float(c[7])), float(c[4])) for c in rows]
+            if fetch < limit:
+                first = fresh[0][0]
+                fresh = ([tuple(r) for r in cached if r[0] < first] + fresh)[-limit:]
+            series[symbol] = fresh
+            if cache is not None:
+                cache[symbol] = fresh
         else:
             failed += 1
 
@@ -262,45 +293,102 @@ def build_views(series, slot):
     }
 
 
-def main():
-    dry_run = "--dry-run" in sys.argv
+def cache_path():
+    state = os.environ.get("STATE_DIRECTORY")
+    return os.path.join(state, CACHE_FILE) if state else None
+
+
+def load_cache():
+    path = cache_path()
+    if not path:
+        return None
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def save_cache(cache, keep):
+    """Write the cache for the pairs still trading, replacing the file atomically."""
+    path = cache_path()
+    if cache is None or not path:
+        return
+    tmp = path + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump({s: rows for s, rows in cache.items() if s in keep}, f, separators=(",", ":"))
+    os.replace(tmp, path)
+
+
+def run(dry_run):
+    """Collect and save one slot. Returns a one-line summary."""
     start = time.monotonic()
     now_ms = int(time.time() * 1000)
     slot = now_ms - now_ms % SLOT_MS - SLOT_MS
     crypto, tradfi = trading_contracts()
-    series = read_candles(crypto, "5m", SLOTS_PER_DAY, slot)
-    entries = [(rows[-1][1], rows[-1][2], symbol) for symbol, rows in series.items()]
-    high_caps = high_cap_pairs_saved()
-    row = build_row(entries, slot, high_caps)
-    if high_caps:
-        row["bucket"] = bucket_totals(entries, high_caps)
-    # A missing TradFi pair only drops it from the lists, so no minimum share.
-    tradfi_series = read_candles(active_tradfi(tradfi), "5m", SLOTS_PER_DAY, slot, min_share=0)
+    cache = load_cache()
+    cached = len(cache or {})
+    try:
+        series = read_candles(crypto, "5m", SLOTS_PER_DAY, slot, cache=cache)
+        entries = [(rows[-1][1], rows[-1][2], symbol) for symbol, rows in series.items()]
+        high_caps = high_cap_pairs_saved()
+        row = build_row(entries, slot, high_caps)
+        if high_caps:
+            row["bucket"] = bucket_totals(entries, high_caps)
+        # A missing TradFi pair only drops it from the lists, so no minimum share.
+        tradfi_series = read_candles(active_tradfi(tradfi), "5m", SLOTS_PER_DAY, slot, min_share=0, cache=cache)
+    finally:
+        if not dry_run:
+            save_cache(cache, set(crypto) | set(tradfi))
     views = build_views({**series, **tradfi_series}, slot)
-    print(f"collected {len(series)} crypto and {len(tradfi_series)} TradFi pairs in {time.monotonic() - start:.0f}s")
+    summary = (
+        f"collected {len(series)} crypto and {len(tradfi_series)} TradFi pairs "
+        f"in {time.monotonic() - start:.0f}s ({cached} cached)"
+    )
+    print(summary)
     if dry_run:
         print(json.dumps(row))
         for period, view in views.items():
             print(period, len(view["coins"]), "coins", len(json.dumps(view, separators=(",", ":"))), "bytes")
-        return
+        return summary
     result = post("/rows", row)
     print(f"{row['ts']} added={result['added']}: top trades {row['tR'][0]}")
     for period, view in views.items():
         post(f"/coins?period={period}", view)
     print(f"saved coin lists for {len(views)} periods")
-    ping_healthcheck()
+    return f"{row['ts']} {summary}, total {time.monotonic() - start:.0f}s"
 
 
-def ping_healthcheck():
-    """Tell the monitor this run saved its data. Never fails the run itself."""
+def stop(signum, _frame):
+    # systemd sends SIGTERM when the run passes TimeoutStartSec.
+    raise SystemExit(f"stopped by signal {signum} (run too long?)")
+
+
+def main():
+    dry_run = "--dry-run" in sys.argv
+    if dry_run:
+        run(dry_run)
+        return
+    signal.signal(signal.SIGTERM, stop)
+    ping_healthcheck("/start")
+    try:
+        summary = run(dry_run)
+    except BaseException as e:
+        ping_healthcheck("/fail", f"{type(e).__name__}: {e}")
+        raise
+    ping_healthcheck("", summary)
+
+
+def ping_healthcheck(suffix="", message=""):
+    """Report to the monitor (suffix "/start", "/fail" or "" for success). Never fails the run itself."""
     url = os.environ.get("HEALTHCHECK_URL")
     if not url:
         return
     try:
-        urllib.request.urlopen(url, timeout=10).read()
-        print("healthcheck pinged")
+        urllib.request.urlopen(url + suffix, data=message.encode() or None, timeout=10).read()
+        print(f"healthcheck pinged{suffix}")
     except (urllib.error.URLError, TimeoutError) as e:
-        print(f"healthcheck ping failed: {e}")
+        print(f"healthcheck ping{suffix} failed: {e}")
 
 
 if __name__ == "__main__":
