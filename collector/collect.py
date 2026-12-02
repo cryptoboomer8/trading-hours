@@ -13,7 +13,7 @@ Standard library only. Environment:
   ORION_WRITE_SECRET  the Worker's WRITE_SECRET
   ORION_API_URL       defaults to the deployed Worker
   HEALTHCHECK_URL     optional: /start when a run begins, the plain URL once it
-                      saved its data, /fail with the reason if it didn't
+                      saved its data, /log with the reason if it didn't
   STATE_DIRECTORY     set by systemd's StateDirectory=; holds the candle cache
 
 The cache keeps the last day of 5-minute candles between runs, so a run only
@@ -198,16 +198,24 @@ def build_row(entries, slot, high_caps):
     return row
 
 
-def post(path, body):
-    result, _ = request(
-        os.environ.get("ORION_API_URL", API_URL) + path,
-        headers={
-            "Authorization": f"Bearer {os.environ['ORION_WRITE_SECRET']}",
-            "Content-Type": "application/json",
-        },
-        body=body,
-    )
-    return result
+def post(path, body, attempts=2):
+    """POST to the Worker, retrying once: the writes replace or dedupe, so a repeat is safe."""
+    for attempt in range(1, attempts + 1):
+        try:
+            result, _ = request(
+                os.environ.get("ORION_API_URL", API_URL) + path,
+                headers={
+                    "Authorization": f"Bearer {os.environ['ORION_WRITE_SECRET']}",
+                    "Content-Type": "application/json",
+                },
+                body=body,
+            )
+            return result
+        except (urllib.error.URLError, TimeoutError) as e:
+            if attempt == attempts:
+                raise
+            print(f"POST {path} failed ({e}), retrying")
+            time.sleep(2)
 
 
 def read_candles(symbols, interval, limit, last_open_ms, min_share=MIN_SUCCESS_SHARE, cache=None):
@@ -374,13 +382,15 @@ def main():
     try:
         summary = run(dry_run)
     except BaseException as e:
-        ping_healthcheck("/fail", f"{type(e).__name__}: {e}")
+        # /log, not /fail: one bad run is followed by a good one 5 minutes
+        # later, so let the check's grace time decide when it is really down.
+        ping_healthcheck("/log", f"run failed: {type(e).__name__}: {e}")
         raise
     ping_healthcheck("", summary)
 
 
 def ping_healthcheck(suffix="", message=""):
-    """Report to the monitor (suffix "/start", "/fail" or "" for success). Never fails the run itself."""
+    """Report to the monitor (suffix "/start", "/log" or "" for success). Never fails the run itself."""
     url = os.environ.get("HEALTHCHECK_URL")
     if not url:
         return
